@@ -925,10 +925,12 @@ def tune_vm(cfg: Config, vm: str, *, vcpu: int | None = None,
         if running:
             virsh(cfg, "setvcpus", vm, str(vcpu), "--live", check=False)
     if ram_mib is not None:
-        virsh(cfg, "setmaxmem", vm, str(ram_mib), "--config")
-        virsh(cfg, "setmem", vm, str(ram_mib), "--config")
+        # virsh setmaxmem/setmem take KiB unless a unit suffix is given.
+        kib = str(ram_mib * 1024)
+        virsh(cfg, "setmaxmem", vm, kib, "--config")
+        virsh(cfg, "setmem", vm, kib, "--config")
         if running:
-            virsh(cfg, "setmem", vm, str(ram_mib), "--live", check=False)
+            virsh(cfg, "setmem", vm, kib, "--live", check=False)
     return {"name": vm, "vcpu": vcpu, "ram_mib": ram_mib, "running": running}
 
 

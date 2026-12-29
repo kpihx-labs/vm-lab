@@ -99,5 +99,5 @@ uv run pytest -q --timeout=30
 
 ## License
 
-[BUSL-1.1](LICENSE) — `vm-lab 1.1.1`, Change Date 2030-12-29,
+[BUSL-1.1](LICENSE) — `vm-lab 1.1.2`, Change Date 2030-12-29,
 Change License AGPL-3.0-only.

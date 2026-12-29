@@ -178,7 +178,8 @@ def test_tune_and_lifecycle(cfg: Config, fake_run):
     }
     joined = "\n".join(" ".join(c) for c in calls)
     assert "setvcpus vm1 6 --config" in joined
-    assert "setmaxmem vm1 8192 --config" in joined
+    assert "setmaxmem vm1 8388608 --config" in joined
+    assert "setmem vm1 8388608 --config" in joined
     assert pv.lifecycle(cfg, "start", "vm1") == "started"
     responses["virsh --connect qemu:///test domstate vm1"] = subprocess.CompletedProcess([], 0, "running\n", "")
     assert pv.lifecycle(cfg, "stop", "vm1") == "shutdown requested"
