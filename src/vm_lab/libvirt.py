@@ -152,6 +152,15 @@ def domain_ip(cfg: Config, name: str) -> str:
     return ", ".join(sorted(set(ips))) if ips else "-"
 
 
+def _memory_to_mib(value: str) -> str:
+    """Convert virsh dominfo 'Max memory' (KiB) into a friendly MiB figure."""
+    digits = re.match(r"\s*(\d+)", value or "")
+    if not digits:
+        return value.strip() or "-"
+    mib = int(digits.group(1)) // 1024
+    return f"{mib} MiB" if mib else f"{digits.group(1)} KiB"
+
+
 def list_domains(cfg: Config) -> list[DomainInfo]:
     res = virsh(cfg, "list", "--all", "--name", check=False)
     if res.returncode != 0:
@@ -168,7 +177,7 @@ def list_domains(cfg: Config) -> list[DomainInfo]:
             name=name,
             state=state,
             vcpu=info.get("CPU(s)", "-"),
-            ram_mib=info.get("Max memory", "-"),
+            ram_mib=_memory_to_mib(info.get("Max memory", "")),
             disk=", ".join(Path(d.source).name for d in disks) if disks else "-",
             ip=domain_ip(cfg, name) if "running" in state else "-",
         ))

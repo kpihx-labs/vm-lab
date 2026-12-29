@@ -132,9 +132,10 @@ def doctor() -> None:
         pools = virsh(cfg, "pool-list", "--name", check=False)
         names = [ln.strip() for ln in pools.stdout.splitlines() if ln.strip()] if pools.returncode == 0 else []
         row("pools", bool(names), ", ".join(names) or "none")
-        domains = [ln.strip() for ln in conn.stdout.splitlines()
+        dom_res = virsh(cfg, "list", "--all", "--name", check=False)
+        domains = [ln.strip() for ln in dom_res.stdout.splitlines()
                    if ln.strip() and SAFE_NAME.fullmatch(ln.strip())]
-        row("domains", None, f"{len(domains)} defined")
+        row("domains", True, f"{len(domains)} defined")
 
     row("os_dir", cfg.os_dir.is_dir(), str(cfg.os_dir))
     row("images_dir", cfg.images_dir.is_dir(), str(cfg.images_dir))
@@ -156,7 +157,7 @@ def doctor() -> None:
             if line.startswith("MemTotal:"):
                 ram_gib = f"{int(line.split()[1]) / (1024 * 1024):.1f} GiB"
                 break
-    row("host RAM", None, ram_gib)
+    row("host RAM", True, ram_gib)
     rich_out.print(table)
     for w in warnings:
         rich_out.print(f"[yellow]warning[/yellow] {w}")
