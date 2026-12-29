@@ -35,9 +35,12 @@ rich_out = Console()
 rich_err = Console(stderr=True)
 
 
+_CONFIG_OVERRIDE: Path | None = None
+
+
 def _cfg() -> Config:
     try:
-        return Config.load()
+        return Config.load(_CONFIG_OVERRIDE)
     except ConfigError as exc:
         rich_err.print(f"[red]error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -55,7 +58,10 @@ def _guard(fn, *args, **kwargs):
 def _version_option(
     ctx: typer.Context,
     version: bool = typer.Option(False, "--version", "-V", help="Show version and exit.", is_eager=True),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to a declarative config.jsonc."),
 ) -> None:
+    global _CONFIG_OVERRIDE
+    _CONFIG_OVERRIDE = config
     if version:
         rich_out.print(f"vm-lab {__version__}")
         raise typer.Exit()
@@ -188,7 +194,8 @@ def create(
     vcpu: int | None = typer.Option(None, "--vcpu", help="Number of vCPUs."),
     ram: str | None = typer.Option(None, "--ram", help="RAM, e.g. 6G or 6144."),
     disk: str | None = typer.Option(None, "--disk", help="Disk size, e.g. 48G."),
-    unattended: bool = typer.Option(False, "--unattended", help="Attach unattended install seed."),
+    unattended: bool | None = typer.Option(None, "--unattended/--no-unattended",
+                                           help="Enable/disable unattended seed (default: from profile)."),
     iso: str | None = typer.Option(None, "--iso", help="Override boot ISO path or symlink name."),
     image: str | None = typer.Option(None, "--image", help="Override base qcow2 image."),
     start: bool = typer.Option(False, "--start", help="Start the guest immediately."),

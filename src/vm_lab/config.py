@@ -12,8 +12,8 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path("~/.config/vm-lab/config.jsonc")
 DEFAULT_OS_DIR = Path("~/OS")
-DEFAULT_IMAGES_DIR = Path("~/VMs/images")
-DEFAULT_SHARED_DIR = Path("~/VMs/shared")
+DEFAULT_IMAGES_DIR = Path("~/.local/share/vm-lab/images")
+DEFAULT_SHARED_DIR = Path("~/.local/share/vm-lab/shared")
 DEFAULT_ASSETS_DIR = Path("~/.config/vm-lab/assets")
 DEFAULT_LIBVIRT_URI = "qemu:///system"
 
@@ -165,10 +165,25 @@ class Profile:
     static_ip: str | None = None
     gateway: str | None = None
     dns: list[str] = field(default_factory=list)
+    ssh_keys: list[str] = field(default_factory=list)
+    locale: str = "en_US.UTF-8"
+    timezone: str = "UTC"
+    packages: list[str] = field(default_factory=list)
+    desktop: str | None = None
 
     @property
     def kind(self) -> str:
         return "image" if self.image else "iso"
+
+    @property
+    def unattended_mode(self) -> str | None:
+        """Return the resolved provisioning mode, auto-detecting when omitted."""
+        if isinstance(self.unattended, str) and self.unattended:
+            return self.unattended
+        if self.unattended is False:
+            return None
+        return detect_unattended(self)
+
 
     def merged(self, *, vcpu: int | None = None, ram: str | int | None = None) -> "Profile":
         copy = Profile(**{f: (list(v) if isinstance(v, list) else v) for f, v in vars(self).items()})
@@ -177,6 +192,23 @@ class Profile:
         if ram is not None:
             copy.ram = parse_memory(ram)
         return copy
+
+
+def detect_unattended(profile: Profile) -> str | None:
+    """Infer an unattended provisioning mode from image/ISO and OS variant."""
+    blob = " ".join(str(x or "").lower() for x in
+                    (profile.image, profile.iso, profile.os_variant, profile.name))
+    if "win" in blob:
+        return "autounattend"
+    if "cloud" in blob or profile.image:
+        return "cloud-init"
+    if "fedora" in blob or "rhel" in blob:
+        return "kickstart"
+    if "ubuntu" in blob and ("server" in blob or "live" in blob):
+        return "autoinstall"
+    if "ubuntu" in blob or "mint" in blob or "debian" in blob:
+        return "preseed"
+    return None
 
 
 @dataclass
@@ -219,14 +251,31 @@ class Config:
                 "guest_password": defaults.get("guest_password", "labpass"),
                 "graphics": defaults.get("graphics", "spice"),
                 "network": defaults.get("network", "default"),
+                "locale": defaults.get("locale", "en_US.UTF-8"),
+                "timezone": defaults.get("timezone", "UTC"),
+                "ssh_keys": list(defaults.get("ssh_keys") or []),
+                "packages": list(defaults.get("packages") or []),
+                "desktop": defaults.get("desktop"),
             }
             for key in (
                 "iso", "image", "os_variant", "uefi", "tpm", "secure_boot", "video",
                 "unattended", "extra_isos", "guest_user", "guest_password",
                 "graphics", "network", "kernel_args", "liveimg", "static_ip", "gateway", "dns",
+                "ssh_keys", "locale", "timezone", "packages", "desktop",
             ):
                 if key in spec:
                     merged[key] = spec[key]
+            if isinstance(merged.get("ssh_keys"), str):
+                merged["ssh_keys"] = [merged["ssh_keys"]]
+            if isinstance(merged.get("packages"), str):
+                merged["packages"] = [merged["packages"]]
+            unattended = merged.get("unattended")
+            if unattended is True:
+                merged["unattended"] = detect_unattended(
+                    Profile(name=name, iso=merged.get("iso"), image=merged.get("image"),
+                            os_variant=str(merged.get("os_variant", "generic"))))
+            elif unattended is False:
+                merged["unattended"] = None
             for key in ("vcpu",):
                 if key in spec:
                     merged[key] = int(spec[key])

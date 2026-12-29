@@ -16,7 +16,7 @@ runner = CliRunner()
 
 def test_version_and_help():
     res = runner.invoke(app, ["--version"])
-    assert res.exit_code == 0 and "1.0.0" in res.stdout
+    assert res.exit_code == 0 and "1.1.0" in res.stdout
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0
     for cmd in ("init", "link-isos", "doctor", "list", "create", "clone", "tune",

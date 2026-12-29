@@ -6,6 +6,7 @@ import ipaddress
 import json
 import secrets
 import shutil
+import subprocess
 from pathlib import Path
 
 from .config import Config, ConfigError, Profile, parse_disk, parse_memory
@@ -60,13 +61,139 @@ def random_mac() -> str:
     return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
 
 
+def _yaml_str(value: object) -> str:
+    """Quote a scalar safely for YAML (JSON strings are valid YAML scalars)."""
+    return json.dumps(str(value))
+
+
+def hash_password(password: str) -> str:
+    """Produce a SHA-512 crypt ($6$) hash for autoinstall/kickstart seeds."""
+    salt = secrets.token_hex(8)[:16]
+    proc = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "--", password],
+                          text=True, capture_output=True)
+    hashed = proc.stdout.strip()
+    if proc.returncode != 0 or not hashed.startswith("$6$"):
+        raise ConfigError("openssl is required to hash provisioning passwords")
+    return hashed
+
+
+def _ssh_keys(profile: Profile, ssh_key: str | None = None) -> list[str]:
+    keys = [k.strip() for k in profile.ssh_keys if str(k).strip()]
+    if ssh_key and ssh_key.strip():
+        keys.append(ssh_key.strip())
+    return keys
+
+
+def _packages(profile: Profile, defaults: list[str] | None = None) -> list[str]:
+    pkgs = list(defaults or []) + [str(p).strip() for p in profile.packages if str(p).strip()]
+    if profile.desktop and str(profile.desktop).strip():
+        pkgs.append(str(profile.desktop).strip())
+    return list(dict.fromkeys(pkgs))
+
+
+def _network_config(profile: Profile, mac: str | None = None) -> str:
+    match_block = f'      macaddress: "{mac}"\n' if mac else '      name: "en*"\n'
+    if profile.static_ip:
+        routes = f"    routes:\n      - to: default\n        via: {profile.gateway}\n" if profile.gateway else ""
+        nameservers = ""
+        if profile.dns:
+            addresses = "\n".join(f"        - {_yaml_str(ns)}" for ns in profile.dns)
+            nameservers = f"    nameservers:\n      addresses:\n{addresses}\n"
+        return (
+            "version: 2\n"
+            "renderer: NetworkManager\n"
+            "ethernets:\n"
+            "  primary:\n"
+            "    match:\n"
+            f"{match_block}"
+            "    dhcp4: false\n"
+            f"    addresses: [{_yaml_str(profile.static_ip)}]\n"
+            f"{routes}{nameservers}"
+        )
+    # Explicit DHCP for the guest NIC so NetworkManager brings the link up
+    # even when the cloud image ships no default connection profile.
+    return (
+        "version: 2\n"
+        "renderer: NetworkManager\n"
+        "ethernets:\n"
+        "  primary:\n"
+        "    match:\n"
+        f"{match_block}"
+        "    dhcp4: true\n"
+        "    dhcp6: false\n"
+    )
+
+
+def _autoinstall_files(name: str, profile: Profile, ssh_key: str | None = None,
+                       mac: str | None = None) -> dict[str, str]:
+    """Subiquity autoinstall.yaml + NoCloud user-data/meta-data seed."""
+    user = profile.guest_user
+    password = profile.guest_password
+    keys = _ssh_keys(profile, ssh_key)
+    packages = _packages(profile, ["qemu-guest-agent", "spice-vdagent",
+                                   "openssh-server", "curl", "git"])
+    pkg_lines = "\n".join(f"    - {_yaml_str(p)}" for p in packages)
+    key_lines = "\n".join(f"    - {_yaml_str(k)}" for k in keys)
+    ssh_block = f"  authorized-keys:\n{key_lines}\n" if keys else ""
+    network_yaml = "\n".join("  " + line for line in _network_config(profile, mac).splitlines())
+    user_data = "\n".join([
+        "#cloud-config",
+        f"hostname: {name}",
+        f"locale: {_yaml_str(profile.locale)}",
+        f"timezone: {_yaml_str(profile.timezone)}",
+        "runcmd:",
+        "  - mkdir -p /mnt/shared",
+        '  - grep -q " /mnt/shared " /etc/fstab || echo "shared /mnt/shared 9p trans=virtio,version=9p2000.L,_netdev,rw 0 0" >> /etc/fstab',
+        "  - mount -a || true",
+        "",
+    ])
+    autoinstall = f"""version: 1
+locale: {_yaml_str(profile.locale)}
+keyboard:
+  layout: us
+timezone: {_yaml_str(profile.timezone)}
+network:
+{network_yaml}
+storage:
+  layout:
+    method: guided
+    type: lvm
+identity:
+  realname: "Lab User"
+  username: {_yaml_str(user)}
+  hostname: {name}
+  password: {_yaml_str(hash_password(password))}
+ssh:
+  allow-pw: true
+{ssh_block}packages:
+{pkg_lines}
+late-commands:
+  - 'curtin in-target --target=/target -- systemctl enable qemu-guest-agent.service || true'
+  - 'curtin in-target --target=/target -- systemctl enable spice-vdagentd.service || true'
+  - 'mkdir -p /target/mnt/shared'
+  - 'echo "shared /mnt/shared 9p trans=virtio,version=9p2000.L,_netdev,rw 0 0" >> /target/etc/fstab'
+user-data:
+  hostname: {name}
+  timezone: {_yaml_str(profile.timezone)}
+"""
+    meta_data = f"instance-id: {name}\nlocal-hostname: {name}\n"
+    return {"autoinstall.yaml": autoinstall, "user-data": user_data, "meta-data": meta_data}
+
+
 def _cloud_init_files(name: str, profile: Profile, ssh_key: str | None = None,
                       mac: str | None = None) -> dict[str, str]:
     user = profile.guest_user
     password = profile.guest_password
+    keys = _ssh_keys(profile, ssh_key)
     authorized = ""
-    if ssh_key:
-        authorized = f"  ssh_authorized_keys:\n    - {ssh_key.strip()}\n"
+    if keys:
+        items = "\n".join(f"      - {_yaml_str(k)}" for k in keys)
+        authorized = f"    ssh_authorized_keys:\n{items}\n"
+    packages = _packages(profile)
+    packages_block = ""
+    if packages:
+        items = "\n".join(f"  - {_yaml_str(p)}" for p in packages)
+        packages_block = f"packages:\n{items}\n"
     fallback_cmds = ""
     if profile.static_ip:
         if mac:
@@ -84,18 +211,20 @@ def _cloud_init_files(name: str, profile: Profile, ssh_key: str | None = None,
     user_data = f"""#cloud-config
 hostname: {name}
 manage_etc_hosts: true
+locale: {_yaml_str(profile.locale)}
+timezone: {_yaml_str(profile.timezone)}
 users:
-  - name: {user}
+  - name: {_yaml_str(user)}
     groups: [adm, sudo]
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
     lock_passwd: false
-    plain_text_passwd: {password}
+    plain_text_passwd: {_yaml_str(password)}
 {authorized}ssh_pwauth: true
 chpasswd:
   expire: false
 package_update: false
-runcmd:
+{packages_block}runcmd:
   - systemctl enable --now NetworkManager || true
   - systemctl enable --now qemu-guest-agent || true
   - systemctl enable --now spice-vdagent || true
@@ -105,39 +234,8 @@ runcmd:
 {fallback_cmds}final_message: "vm-lab cloud-init complete for {name}"
 """
     meta_data = f"instance-id: {name}\nlocal-hostname: {name}\n"
-    files = {"user-data": user_data, "meta-data": meta_data}
-    match_block = f'      macaddress: "{mac}"\n' if mac else '      name: "en*"\n'
-    if profile.static_ip:
-        routes = f"    routes:\n      - to: default\n        via: {profile.gateway}\n" if profile.gateway else ""
-        nameservers = ""
-        if profile.dns:
-            addresses = "\n".join(f"        - {ns}" for ns in profile.dns)
-            nameservers = f"    nameservers:\n      addresses:\n{addresses}\n"
-        files["network-config"] = (
-            "version: 2\n"
-            "renderer: NetworkManager\n"
-            "ethernets:\n"
-            "  primary:\n"
-            "    match:\n"
-            f"{match_block}"
-            "    dhcp4: false\n"
-            f"    addresses: [{profile.static_ip}]\n"
-            f"{routes}{nameservers}"
-        )
-    else:
-        # Explicit DHCP for the guest NIC so NetworkManager brings the link up
-        # even when the cloud image ships no default connection profile.
-        files["network-config"] = (
-            "version: 2\n"
-            "renderer: NetworkManager\n"
-            "ethernets:\n"
-            "  primary:\n"
-            "    match:\n"
-            f"{match_block}"
-            "    dhcp4: true\n"
-            "    dhcp6: false\n"
-        )
-    return files
+    return {"user-data": user_data, "meta-data": meta_data,
+            "network-config": _network_config(profile, mac)}
 
 
 def _kickstart_files(name: str, profile: Profile, *, liveimg: bool) -> dict[str, str]:
@@ -156,12 +254,25 @@ def _kickstart_files(name: str, profile: Profile, *, liveimg: bool) -> dict[str,
                         f"--hostname={name} --device=link --activate")
     else:
         network_line = f"network --bootproto=dhcp --hostname={name} --device=link --activate"
+    packages = _packages(profile, ["@guest-desktop-agents", "spice-vdagent",
+                                   "qemu-guest-agent", "openssh-server", "curl", "git"])
+    if not profile.desktop:
+        packages.insert(0, "@^workstation-product-environment")
+    pkg_lines = "\n".join(packages)
+    keys = _ssh_keys(profile)
+    post = ""
+    if keys:
+        quoted = "\n".join(f'echo {_yaml_str(k)} >> "${{GUEST_HOME}}/.ssh/authorized_keys"' for k in keys)
+        post = (f'install -d -o {user} -g {user} -m 700 "${{GUEST_HOME}}/.ssh"\n'
+                f'{quoted}\n'
+                f'chmod 600 "${{GUEST_HOME}}/.ssh/authorized_keys"\n'
+                f'chown -R {user}:{user} "${{GUEST_HOME}}/.ssh"\n')
     ks = f"""#version=RHEL9
 text
 reboot
-lang en_US.UTF-8
+lang {profile.locale}
 keyboard --vckeymap=us --xlayouts='us'
-timezone UTC
+timezone {profile.timezone}
 {network_line}
 firewall --enabled --service=ssh
 selinux --permissive
@@ -174,13 +285,7 @@ clearpart --all --initlabel
 autopart --type=lvm
 {install_line}
 %packages
-@^workstation-product-environment
-@guest-desktop-agents
-spice-vdagent
-qemu-guest-agent
-openssh-server
-curl
-git
+{pkg_lines}
 %end
 %post --erroronfail
 systemctl enable qemu-guest-agent.service || true
@@ -188,7 +293,7 @@ systemctl enable spice-vdagentd.service || true
 echo '{user} ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/{user}
 chmod 440 /etc/sudoers.d/{user}
 GUEST_HOME="$(getent passwd {user} | cut -d: -f6)"
-install -d -o {user} -g {user} -m 700 "${{GUEST_HOME}}/.config"
+{post}install -d -o {user} -g {user} -m 700 "${{GUEST_HOME}}/.config"
 echo yes >"${{GUEST_HOME}}/.config/gnome-initial-setup-done"
 chown {user}:{user} "${{GUEST_HOME}}/.config/gnome-initial-setup-done"
 mkdir -p /etc/gdm
@@ -232,10 +337,19 @@ def _preseed_files(name: str, profile: Profile) -> dict[str, str]:
             f"d-i netcfg/get_nameservers string {dns}",
             "d-i netcfg/confirm_static boolean true",
         ]) + "\n"
-    seed = f"""d-i debian-installer/locale string en_US.UTF-8
+    pkgs = " ".join(_packages(profile, ["spice-vdagent", "qemu-guest-agent",
+                                        "openssh-server", "curl", "git", "tmux", "vim"]))
+    keys = _ssh_keys(profile)
+    key_cmd = ""
+    if keys:
+        quoted = "; ".join(f'echo {_yaml_str(k)} >> /home/{user}/.ssh/authorized_keys' for k in keys)
+        key_cmd = (f"in-target mkdir -p /home/{user}/.ssh; in-target chmod 700 /home/{user}/.ssh; "
+                   f"{quoted}; in-target chmod 600 /home/{user}/.ssh/authorized_keys; "
+                   f"in-target chown -R {user}:{user} /home/{user}/.ssh; ")
+    seed = f"""d-i debian-installer/locale string {profile.locale}
 d-i keyboard-configuration/xkb-keymap select us
 d-i console-setup/ask_detect boolean false
-d-i time/zone string UTC
+d-i time/zone string {profile.timezone}
 d-i clock-setup/utc boolean true
 d-i netcfg/choose_interface select auto
 {netcfg}d-i netcfg/get_hostname string {name}
@@ -256,7 +370,7 @@ d-i passwd/user-password password {password}
 d-i passwd/user-password-again password {password}
 d-i user-setup/allow-password-weak boolean true
 d-i user-setup/encrypt-home boolean false
-d-i pkgsel/include string spice-vdagent qemu-guest-agent openssh-server curl git tmux vim
+d-i pkgsel/include string {pkgs}
 d-i pkgsel/update-policy select none
 d-i pkgsel/upgrade select none
 ubiquity ubiquity/summary note
@@ -264,26 +378,38 @@ ubiquity ubiquity/reboot boolean true
 ubiquity ubiquity/success_command string \\
   in-target bash -c 'echo "{user} ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/{user}; chmod 440 /etc/sudoers.d/{user}'; \\
   in-target systemctl enable qemu-guest-agent.service || true; \\
-  in-target mkdir -p /mnt/shared; \\
+  {key_cmd}in-target mkdir -p /mnt/shared; \\
   in-target bash -c 'printf "%s\\n" "shared /mnt/shared 9p trans=virtio,version=9p2000.L,_netdev,rw 0 0" >> /etc/fstab'
 """
     return {"preseed.cfg": seed}
 
 
-def _autounattend_files(name: str, profile: Profile) -> dict[str, str]:
+def _autounattend_files(name: str, profile: Profile, ssh_key: str | None = None) -> dict[str, str]:
+    from xml.sax.saxutils import escape as xml_escape
+
     user = profile.guest_user
     password = profile.guest_password
+    win_locale = profile.locale.split(".")[0].replace("_", "-")
+    keys = _ssh_keys(profile, ssh_key)
+    ssh_command = ""
+    if keys:
+        lines = " &amp; echo ".join(xml_escape(k) for k in keys)
+        ssh_command = (f'<SynchronousCommand wcm:action="add"><Order>2</Order>'
+                       f'<Description>Authorized SSH keys</Description>'
+                       f'<CommandLine>cmd /c mkdir "%PROGRAMDATA%\\ssh" '
+                       f'{lines} &gt;&gt; "%PROGRAMDATA%\\ssh\\administrators_authorized_keys"</CommandLine>'
+                       f'</SynchronousCommand>')
     xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend"
   xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
     <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64"
       publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>
+      <SetupUILanguage><UILanguage>{win_locale}</UILanguage></SetupUILanguage>
       <InputLocale>0409:00000409</InputLocale>
-      <SystemLocale>en-US</SystemLocale>
-      <UILanguage>en-US</UILanguage>
-      <UserLocale>en-US</UserLocale>
+      <SystemLocale>{win_locale}</SystemLocale>
+      <UILanguage>{win_locale}</UILanguage>
+      <UserLocale>{win_locale}</UserLocale>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="amd64"
       publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -321,14 +447,14 @@ def _autounattend_files(name: str, profile: Profile) -> dict[str, str]:
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64"
       publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <ComputerName>{name.upper()}</ComputerName><TimeZone>UTC</TimeZone>
+      <ComputerName>{name.upper()}</ComputerName><TimeZone>{profile.timezone}</TimeZone>
     </component>
   </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64"
       publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <InputLocale>0409:00000409</InputLocale><SystemLocale>en-US</SystemLocale>
-      <UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
+      <InputLocale>0409:00000409</InputLocale><SystemLocale>{win_locale}</SystemLocale>
+      <UILanguage>{win_locale}</UILanguage><UserLocale>{win_locale}</UserLocale>
     </component>
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64"
       publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -347,7 +473,7 @@ def _autounattend_files(name: str, profile: Profile) -> dict[str, str]:
       <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order>
         <Description>VirtIO guest tools</Description>
         <CommandLine>cmd /c if exist E:\\virtio-win-guest-tools.exe (E:\\virtio-win-guest-tools.exe /quiet /norestart) else if exist D:\\virtio-win-guest-tools.exe (D:\\virtio-win-guest-tools.exe /quiet /norestart)</CommandLine>
-      </SynchronousCommand></FirstLogonCommands>
+      </SynchronousCommand>{ssh_command}</FirstLogonCommands>
     </component>
   </settings>
 </unattend>
@@ -358,13 +484,16 @@ def _autounattend_files(name: str, profile: Profile) -> dict[str, str]:
 def make_seed_iso(cfg: Config, name: str, profile: Profile, *, ssh_key: str | None = None,
                   mac: str | None = None) -> Path | None:
     """Build the unattended seed ISO appropriate for the profile."""
-    kind = profile.unattended
+    kind = profile.unattended_mode
     if not kind:
         return None
     folder = cfg.generated_dir / name
     if kind == "cloud-init":
         return build_seed_iso(_cloud_init_files(name, profile, ssh_key, mac),
                               "cidata", folder / "cloud-init.iso")
+    if kind == "autoinstall":
+        return build_seed_iso(_autoinstall_files(name, profile, ssh_key, mac),
+                              "CIDATA", folder / "autoinstall.iso")
     if kind == "kickstart":
         liveimg = profile.liveimg or bool(profile.iso and "live" in profile.iso.lower())
         return build_seed_iso(_kickstart_files(name, profile, liveimg=liveimg),
@@ -372,8 +501,33 @@ def make_seed_iso(cfg: Config, name: str, profile: Profile, *, ssh_key: str | No
     if kind == "preseed":
         return build_seed_iso(_preseed_files(name, profile), "OEMDRV", folder / "preseed.iso")
     if kind == "autounattend":
-        return build_seed_iso(_autounattend_files(name, profile), "OEMDRV", folder / "unattend.iso")
+        return build_seed_iso(_autounattend_files(name, profile, ssh_key),
+                              "OEMDRV", folder / "unattend.iso")
     raise ConfigError(f"unknown unattended mode: {kind!r}")
+
+
+def _extract_autoinstall_boot(cfg: Config, name: str, iso: Path) -> Path | None:
+    """Extract casper kernel/initrd from an Ubuntu installer ISO for --extra-args."""
+    if not shutil.which("xorriso"):
+        return None
+    boot = cfg.generated_dir / name / "boot"
+    boot.mkdir(parents=True, exist_ok=True)
+    listing = run(["xorriso", "-indev", str(iso), "-find", "/"], check=False, capture=True).stdout
+    kernel = next((p for p in ("/casper/vmlinuz", "/install/vmlinuz", "/boot/vmlinuz")
+                   if p in listing), None)
+    initrd = next((p for p in ("/casper/initrd", "/install/initrd.gz", "/boot/initrd.img")
+                   if p in listing), None)
+    if not kernel or not initrd:
+        return None
+    for src, dst in ((kernel, "vmlinuz"), (initrd, "initrd.img")):
+        res = run(["xorriso", "-indev", str(iso), "-extract", src, "-target", "DIRECTORY",
+                   "-outdir", str(boot)], check=False, capture=True)
+        if res.returncode != 0 or not (boot / dst).is_file():
+            return None
+        extracted = boot / Path(src).name
+        if extracted != boot / dst:
+            extracted.replace(boot / dst)
+    return boot
 
 
 def _hardware_args(cfg: Config, profile: Profile, disk_path: Path,
@@ -455,6 +609,8 @@ def _custom_profile(cfg: Config, name: str, *, iso: str | Path | None,
     def _default(key: str, fallback):
         return defaults.get(key, fallback)
 
+    ssh_keys = _default("ssh_keys", [])
+    packages = _default("packages", [])
     return Profile(
         name=name,
         iso=str(iso) if iso is not None else None,
@@ -467,12 +623,17 @@ def _custom_profile(cfg: Config, name: str, *, iso: str | Path | None,
         guest_password=str(_default("guest_password", "labpass")),
         graphics=str(_default("graphics", "spice")),
         network=str(_default("network", "default")),
+        locale=str(_default("locale", "en_US.UTF-8")),
+        timezone=str(_default("timezone", "UTC")),
+        ssh_keys=[ssh_keys] if isinstance(ssh_keys, str) else list(ssh_keys or []),
+        packages=[packages] if isinstance(packages, str) else list(packages or []),
+        desktop=_default("desktop", None),
     )
 
 
 def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
               vcpu: int | None = None, ram: str | int | None = None,
-              disk: str | int | None = None, unattended: bool = False,
+              disk: str | int | None = None, unattended: bool | None = None,
               iso: str | Path | None = None, image: str | Path | None = None,
               start: bool = False, force: bool = False, ssh_key: str | None = None) -> dict:
     """Define a guest from a declarative profile (or custom ISO/qcow2 override)."""
@@ -534,8 +695,12 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
     seed: Path | None = None
     extra_isos: list[Path] = []
     mac = random_mac()
+    mode = profile.unattended_mode
+    # Zero-click declarative installs: profiles with a provisioning mode seed
+    # automatically unless the caller explicitly opts out (--no-unattended).
+    want_seed = (mode is not None) if unattended is None else unattended
     try:
-        if unattended and profile.unattended:
+        if want_seed and mode:
             seed = make_seed_iso(cfg, vm_name, profile, ssh_key=ssh_key, mac=mac)
         for item in profile.extra_isos:
             extra = cfg.resolve_asset(item)
@@ -563,8 +728,22 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
             cmd += ["--console", "pty,target_type=serial"]
 
         if iso_path:
-            cmd += ["--cdrom", str(iso_path)]
-            attached.append(iso_path)
+            if mode == "autoinstall" and seed:
+                # Subiquity needs the 'autoinstall' kernel argument; boot the
+                # extracted casper kernel/initrd with the ISO as install media.
+                boot_dir = _extract_autoinstall_boot(cfg, vm_name, iso_path)
+                extra_args = "autoinstall"
+                if profile.kernel_args:
+                    extra_args += f" {profile.kernel_args}"
+                if boot_dir:
+                    cmd += ["--location", str(boot_dir), "--extra-args", extra_args]
+                    cmd += ["--disk", f"path={iso_path},device=cdrom,bus=sata"]
+                else:
+                    cmd += ["--cdrom", str(iso_path)]
+                attached.append(iso_path)
+            else:
+                cmd += ["--cdrom", str(iso_path)]
+                attached.append(iso_path)
         if seed:
             cmd += ["--disk", f"path={seed},device=cdrom,bus=sata"]
             attached.append(seed)
@@ -702,9 +881,16 @@ def clone_vm(cfg: Config, base: str, name: str, *, count: int = 1,
                 cmd += ["--filesystem", f"type=mount,accessmode=squash,source={cfg.shared_dir},target=shared"]
             # Cloud images get a fresh seed so each clone gets its own hostname.
             if is_cloud:
-                cloud_profile = Profile(name=vm_name, image=str(base_image),
-                                        unattended="cloud-init", guest_user=guest_user)
-                seed = make_seed_iso(cfg, vm_name, cloud_profile, ssh_key=ssh_key)
+                cloud_profile = (source_profile.merged() if source_profile else
+                                 Profile(name=vm_name, image=str(base_image)))
+                cloud_profile.name = vm_name
+                cloud_profile.image = str(base_image)
+                cloud_profile.unattended = "cloud-init"
+                cloud_profile.guest_user = guest_user
+                # Clones use DHCP to avoid duplicate static addresses.
+                cloud_profile.static_ip = None
+                cloud_profile.gateway = None
+                seed = make_seed_iso(cfg, vm_name, cloud_profile, ssh_key=ssh_key, mac=random_mac())
                 if seed:
                     cmd += ["--disk", f"path={seed},device=cdrom,bus=sata"]
                     ensure_libvirt_access(cfg, seed)
