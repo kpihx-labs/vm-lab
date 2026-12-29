@@ -17,11 +17,25 @@ DEFAULT_SHARED_DIR = Path("~/VMs/shared")
 DEFAULT_ASSETS_DIR = Path("~/.config/vm-lab/assets")
 DEFAULT_LIBVIRT_URI = "qemu:///system"
 
-ASSET_SUFFIXES = {
-    ".iso", ".qcow2", ".img", ".CHECKSUM", ".gpg", ".asc",
-    ".sha256", ".sha512", ".md5", ".txt", ".gz", ".zip", ".xz",
-}
+# Only real bootable artifacts and their verification metadata are mirrored into
+# the gitignored asset inventory. Driver trees, docs and archives are ignored.
+ARTIFACT_SUFFIXES = {".iso", ".qcow2", ".img"}
+CHECKSUM_SUFFIXES = {".gpg", ".asc", ".sha256", ".sha512", ".md5"}
+CHECKSUM_NAMES = {"sha256.txt", "sha512.txt", "md5.txt"}
+ARCHIVE_RE = re.compile(r"^(?:ventoy|memtest|netboot)-.*\.(?:tar\.gz|zip)$", re.I)
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def is_artifact(path: Path) -> bool:
+    """Return True when a file under os_dir is an installable asset or checksum."""
+    name = path.name
+    if path.suffix.lower() in ARTIFACT_SUFFIXES:
+        return True
+    if path.suffix.lower() in CHECKSUM_SUFFIXES:
+        return True
+    if name.lower() in CHECKSUM_NAMES or name.upper().endswith("CHECKSUM"):
+        return True
+    return bool(ARCHIVE_RE.match(name))
 
 
 class ConfigError(RuntimeError):
@@ -147,6 +161,10 @@ class Profile:
     graphics: str = "spice"
     network: str = "default"
     kernel_args: str = ""
+    liveimg: bool = False
+    static_ip: str | None = None
+    gateway: str | None = None
+    dns: list[str] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -205,7 +223,7 @@ class Config:
             for key in (
                 "iso", "image", "os_variant", "uefi", "tpm", "secure_boot", "video",
                 "unattended", "extra_isos", "guest_user", "guest_password",
-                "graphics", "network", "kernel_args",
+                "graphics", "network", "kernel_args", "liveimg", "static_ip", "gateway", "dns",
             ):
                 if key in spec:
                     merged[key] = spec[key]

@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import ASSET_SUFFIXES, Config
+from .config import Config, is_artifact
 from .libvirt import ensure_libvirt_access
 
 
@@ -35,7 +35,14 @@ def discover_assets(os_dir: Path) -> dict[str, Path]:
         return found
     candidates: list[Path] = []
     for path in sorted(os_dir.rglob("*")):
-        if path.is_file() and path.suffix in ASSET_SUFFIXES:
+        if not (path.is_file() and is_artifact(path)):
+            continue
+        rel = path.relative_to(os_dir)
+        # Bootable images can live anywhere in the tree; auxiliary files
+        # (checksums, archives) are only mirrored near the top so extracted
+        # payload trees never flood the inventory.
+        shallow = len(rel.parts) <= 3
+        if path.suffix.lower() in (".iso", ".qcow2") or shallow:
             candidates.append(path)
     for path in candidates:
         rel = path.relative_to(os_dir)

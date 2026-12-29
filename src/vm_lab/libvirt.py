@@ -20,9 +20,10 @@ class CommandError(RuntimeError):
     def __init__(self, cmd: list[str], returncode: int, stdout: str, stderr: str):
         self.cmd = cmd
         self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-        super().__init__(f"command failed ({returncode}): {' '.join(cmd)}\n{stderr.strip() or stdout.strip()}")
+        self.stdout = stdout or ""
+        self.stderr = stderr or ""
+        detail = self.stderr.strip() or self.stdout.strip()
+        super().__init__(f"command failed ({returncode}): {' '.join(cmd)}" + (f"\n{detail}" if detail else ""))
 
 
 def run(cmd: list[str], *, check: bool = True, capture: bool = False,

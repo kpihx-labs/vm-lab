@@ -31,6 +31,18 @@ def test_seed_file_generators(cfg: Config):
     assert "hostname: demo" in cloud["user-data"]
     assert "ssh-ed25519 AAAA" in cloud["user-data"]
     assert "instance-id: demo" in cloud["meta-data"]
+    static = cfg.profiles["fedora-cloud"].merged()
+    static.static_ip = "192.168.122.50/24"
+    static.gateway = "192.168.122.1"
+    static.dns = ["1.1.1.1"]
+    import yaml
+    files = pv._cloud_init_files("demo", static, mac="52:54:00:aa:bb:cc")
+    parsed = yaml.safe_load(files["user-data"])
+    assert parsed["hostname"] == "demo"
+    net = yaml.safe_load(files["network-config"])
+    assert net["ethernets"]["primary"]["addresses"] == ["192.168.122.50/24"]
+    assert net["ethernets"]["primary"]["routes"][0]["via"] == "192.168.122.1"
+    assert net["ethernets"]["primary"]["match"]["macaddress"] == "52:54:00:aa:bb:cc"
     ks = pv._kickstart_files("demo", cfg.profiles["fedora-44"], liveimg=True)
     assert "liveimg --url=" in ks["ks.cfg"]
     assert "rootpw --plaintext" in ks["ks.cfg"]
@@ -59,22 +71,22 @@ def test_create_iso_profile(cfg: Config, fake_run):
     assert disk.parent == cfg.images_dir
     joined = "\n".join(" ".join(c) for c in calls)
     assert "qemu-img create -f qcow2" in joined
+    assert "--name f44 " in joined
     assert "--graphics spice,listen=127.0.0.1" in joined
     assert "--video virtio" in joined
     assert "target=shared" in joined
     assert "--cdrom" in joined
 
 
-def test_create_unattended_uses_location_and_extra_args(cfg: Config, fake_run, monkeypatch):
+def test_create_unattended_attaches_seed_iso(cfg: Config, fake_run, monkeypatch):
     calls, _ = fake_run
-    monkeypatch.setattr(pv, "make_seed_iso", lambda cfg, name, profile, ssh_key=None: cfg.generated_dir / "seed.iso")
+    monkeypatch.setattr(pv, "make_seed_iso", lambda cfg, name, profile, ssh_key=None, mac=None: cfg.generated_dir / "seed.iso")
     iso = cfg.os_dir / "linux" / "fedora" / "fedora-44-workstation-amd64.iso"
     iso.parent.mkdir(parents=True)
     iso.write_bytes(b"ISO")
     pv.create_vm(cfg, "fedora-44", name="f44-auto", unattended=True)
     joined = "\n".join(" ".join(c) for c in calls)
-    assert "--location" in joined
-    assert "inst.ks=hd:LABEL=KS:/ks.cfg" in joined
+    assert "--cdrom" in joined
     assert "seed.iso" in joined
 
 
@@ -88,7 +100,24 @@ def test_create_cloud_image_uses_cow_overlay(cfg: Config, fake_run):
     joined = "\n".join(" ".join(c) for c in calls)
     assert f"-b {base}" in joined
     assert "qemu-img create -f qcow2 -F qcow2" in joined
+    assert f"qemu-img resize {info['disk']} 48G" in joined
     assert "cloud-init.iso" in joined
+    assert pv.get_guest_user(cfg, "cloud1") == "fedora"
+
+
+def test_create_adhoc_iso_without_named_profile(cfg: Config, fake_run):
+    calls, _ = fake_run
+    iso = cfg.os_dir / "linux" / "custom.iso"
+    iso.parent.mkdir(parents=True)
+    iso.write_bytes(b"ISO")
+    info = pv.create_vm(cfg, "adhoc", iso="linux/custom.iso", name="adhoc",
+                        vcpu=2, ram="4G", disk="32G")
+    assert info["name"] == "adhoc" and info["disk_gib"] == 32
+    assert info["vcpu"] == 2 and info["ram"] == 4096
+    joined = "\n".join(" ".join(c) for c in calls)
+    assert "qemu-img create -f qcow2" in joined and "32G" in joined
+    assert "--cdrom" in joined and "custom.iso" in joined
+    assert pv.read_metadata(cfg, "adhoc")["guest_user"] == "labuser"
 
 
 def test_create_duplicate_requires_force(cfg: Config, fake_run, responses=None):
@@ -112,6 +141,20 @@ def test_clone_creates_cow_overlay_and_defines(cfg: Config, fake_run):
     assert joined.count("qemu-img create -f qcow2 -F qcow2") == 2
     assert "virsh --connect qemu:///test define" in joined
     assert "--import" in joined
+
+
+def test_clone_cloud_image_inherits_bios_and_cloud_init(cfg: Config, fake_run):
+    """Cloning a cloud image must not force UEFI and must seed a unique hostname."""
+    calls, _ = fake_run
+    base = cfg.os_dir / "cloud" / "fedora-44-cloud-amd64.qcow2"
+    base.parent.mkdir(parents=True)
+    base.write_bytes(b"BASE")
+    result = pv.clone_vm(cfg, "fedora-44-cloud-amd64.qcow2", "cloud-clone")
+    assert result[0]["name"] == "cloud-clone"
+    joined = "\n".join(" ".join(c) for c in calls)
+    assert "--boot uefi" not in joined
+    assert "cloud-init.iso" in joined
+    assert pv.get_guest_user(cfg, "cloud-clone") == "fedora"
 
 
 def test_clone_ephemeral_uses_virsh_create(cfg: Config, fake_run):

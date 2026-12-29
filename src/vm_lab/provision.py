@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
+import secrets
 import shutil
 from pathlib import Path
 
@@ -52,12 +55,32 @@ def build_seed_iso(files: dict[str, str], label: str, output: Path) -> Path:
     return output
 
 
-def _cloud_init_files(name: str, profile: Profile, ssh_key: str | None = None) -> dict[str, str]:
+def random_mac() -> str:
+    """Generate a locally administered virtio MAC address."""
+    return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
+
+
+def _cloud_init_files(name: str, profile: Profile, ssh_key: str | None = None,
+                      mac: str | None = None) -> dict[str, str]:
     user = profile.guest_user
     password = profile.guest_password
     authorized = ""
     if ssh_key:
         authorized = f"  ssh_authorized_keys:\n    - {ssh_key.strip()}\n"
+    fallback_cmds = ""
+    if profile.static_ip:
+        if mac:
+            fallback_cmds = (
+                f'  - IFACE="$(grep -li "{mac}" /sys/class/net/*/address | cut -d/ -f5 | head -1)"; '
+                f'ip -4 addr replace {profile.static_ip} dev "$IFACE" || true\n'
+            )
+        else:
+            fallback_cmds = (
+                f'  - IFACE="$(ls /sys/class/net | grep "^en" | head -1)"; '
+                f'ip -4 addr replace {profile.static_ip} dev "$IFACE" || true\n'
+            )
+        if profile.gateway:
+            fallback_cmds += f"  - ip route replace default via {profile.gateway} || true\n"
     user_data = f"""#cloud-config
 hostname: {name}
 manage_etc_hosts: true
@@ -72,18 +95,33 @@ users:
 chpasswd:
   expire: false
 package_update: false
-packages:
-  - qemu-guest-agent
-  - spice-vdagent
-  - curl
-  - git
 runcmd:
+  - systemctl enable --now NetworkManager || true
   - systemctl enable --now qemu-guest-agent || true
   - systemctl enable --now spice-vdagent || true
-final_message: "vm-lab cloud-init complete for {name}"
+{fallback_cmds}final_message: "vm-lab cloud-init complete for {name}"
 """
     meta_data = f"instance-id: {name}\nlocal-hostname: {name}\n"
-    return {"user-data": user_data, "meta-data": meta_data}
+    files = {"user-data": user_data, "meta-data": meta_data}
+    if profile.static_ip:
+        routes = f"    routes:\n      - to: default\n        via: {profile.gateway}\n" if profile.gateway else ""
+        nameservers = ""
+        if profile.dns:
+            addresses = "\n".join(f"        - {ns}" for ns in profile.dns)
+            nameservers = f"    nameservers:\n      addresses:\n{addresses}\n"
+        match_block = f'      macaddress: "{mac}"\n' if mac else '      name: "en*"\n'
+        files["network-config"] = (
+            "version: 2\n"
+            "renderer: NetworkManager\n"
+            "ethernets:\n"
+            "  primary:\n"
+            "    match:\n"
+            f"{match_block}"
+            "    dhcp4: false\n"
+            f"    addresses: [{profile.static_ip}]\n"
+            f"{routes}{nameservers}"
+        )
+    return files
 
 
 def _kickstart_files(name: str, profile: Profile, *, liveimg: bool) -> dict[str, str]:
@@ -93,13 +131,22 @@ def _kickstart_files(name: str, profile: Profile, *, liveimg: bool) -> dict[str,
         "liveimg --url=file:///run/install/repo/LiveOS/squashfs.img"
         if liveimg else ""
     )
+    if profile.static_ip:
+        net = ipaddress.IPv4Network(profile.static_ip, strict=False)
+        ip = profile.static_ip.split("/")[0]
+        dns = ",".join(profile.dns) if profile.dns else (profile.gateway or "1.1.1.1")
+        network_line = (f"network --bootproto=static --ip={ip} --netmask={net.netmask} "
+                        f"--gateway={profile.gateway or ip} --nameserver={dns} "
+                        f"--hostname={name} --device=link --activate")
+    else:
+        network_line = f"network --bootproto=dhcp --hostname={name} --device=link --activate"
     ks = f"""#version=RHEL9
 text
 reboot
 lang en_US.UTF-8
 keyboard --vckeymap=us --xlayouts='us'
 timezone UTC
-network --bootproto=dhcp --hostname={name} --device=link --activate
+{network_line}
 firewall --enabled --service=ssh
 selinux --permissive
 firstboot --disable
@@ -156,13 +203,26 @@ systemctl enable mnt-shared.mount || true
 def _preseed_files(name: str, profile: Profile) -> dict[str, str]:
     user = profile.guest_user
     password = profile.guest_password
+    netcfg = ""
+    if profile.static_ip:
+        net = ipaddress.IPv4Network(profile.static_ip, strict=False)
+        ip = profile.static_ip.split("/")[0]
+        dns = " ".join(profile.dns) if profile.dns else (profile.gateway or "1.1.1.1")
+        netcfg = "\n".join([
+            "d-i netcfg/disable_dhcp boolean true",
+            f"d-i netcfg/get_ipaddress string {ip}",
+            f"d-i netcfg/get_netmask string {net.netmask}",
+            f"d-i netcfg/get_gateway string {profile.gateway or ip}",
+            f"d-i netcfg/get_nameservers string {dns}",
+            "d-i netcfg/confirm_static boolean true",
+        ]) + "\n"
     seed = f"""d-i debian-installer/locale string en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
 d-i console-setup/ask_detect boolean false
 d-i time/zone string UTC
 d-i clock-setup/utc boolean true
 d-i netcfg/choose_interface select auto
-d-i netcfg/get_hostname string {name}
+{netcfg}d-i netcfg/get_hostname string {name}
 d-i netcfg/get_domain string local
 d-i mirror/country string manual
 d-i mirror/http/hostname string archive.ubuntu.com
@@ -279,45 +339,47 @@ def _autounattend_files(name: str, profile: Profile) -> dict[str, str]:
     return {"Autounattend.xml": xml}
 
 
-def make_seed_iso(cfg: Config, name: str, profile: Profile, *, ssh_key: str | None = None) -> Path | None:
+def make_seed_iso(cfg: Config, name: str, profile: Profile, *, ssh_key: str | None = None,
+                  mac: str | None = None) -> Path | None:
     """Build the unattended seed ISO appropriate for the profile."""
     kind = profile.unattended
     if not kind:
         return None
     folder = cfg.generated_dir / name
     if kind == "cloud-init":
-        return build_seed_iso(_cloud_init_files(name, profile, ssh_key), "cidata", folder / "cloud-init.iso")
+        return build_seed_iso(_cloud_init_files(name, profile, ssh_key, mac),
+                              "cidata", folder / "cloud-init.iso")
     if kind == "kickstart":
-        liveimg = bool(profile.iso and "live" in profile.iso.lower())
-        return build_seed_iso(_kickstart_files(name, profile, liveimg=liveimg), "KS", folder / "kickstart.iso")
+        liveimg = profile.liveimg or bool(profile.iso and "live" in profile.iso.lower())
+        return build_seed_iso(_kickstart_files(name, profile, liveimg=liveimg),
+                              "OEMDRV", folder / "kickstart.iso")
     if kind == "preseed":
-        return build_seed_iso(_preseed_files(name, profile), "PRESEED", folder / "preseed.iso")
+        return build_seed_iso(_preseed_files(name, profile), "OEMDRV", folder / "preseed.iso")
     if kind == "autounattend":
         return build_seed_iso(_autounattend_files(name, profile), "OEMDRV", folder / "unattend.iso")
     raise ConfigError(f"unknown unattended mode: {kind!r}")
 
 
 def _hardware_args(cfg: Config, profile: Profile, disk_path: Path,
-                   *, existing_disk: bool = False, start: bool = False) -> list[str]:
+                   *, vm_name: str, mac: str | None = None,
+                   start: bool = False) -> list[str]:
     """Common SPICE + VirtIO + shared-folder hardware arguments for virt-install."""
     disk_spec = f"path={disk_path},format=qcow2,bus=virtio,cache=writeback,discard=unmap"
-    if not existing_disk:
-        # Caller already created the file; virt-install imports it as-is.
-        pass
     args = [
         "virt-install", "--connect", cfg.libvirt_uri,
+        "--name", vm_name,
         "--vcpus", str(profile.vcpu),
         "--memory", str(profile.ram),
         "--cpu", "host-passthrough",
         "--disk", disk_spec,
         "--os-variant", profile.os_variant,
-        "--network", f"network={profile.network},model=virtio",
+        "--network", f"network={profile.network},model=virtio" + (f",mac={mac}" if mac else ""),
         "--graphics", f"{profile.graphics},listen=127.0.0.1",
         "--channel", "spicevmc",
         "--channel", "unix,target.type=virtio,name=org.qemu.guest_agent.0",
         "--video", profile.video,
         "--noautoconsole",
-        "--wait=0" if start else "--wait=-1",
+        *(["--wait=0"] if start else []),
     ]
     if profile.uefi:
         args += ["--boot", "uefi"]
@@ -337,6 +399,61 @@ def _extra_iso_args(paths: list[Path]) -> list[str]:
     return out
 
 
+def metadata_path(cfg: Config, vm: str) -> Path:
+    return cfg.assets_dir / "vms" / f"{validate_name(vm)}.json"
+
+
+def write_metadata(cfg: Config, vm: str, *, profile: str | None = None,
+                   guest_user: str | None = None) -> None:
+    """Persist non-secret guest hints (profile/user) for CLI ergonomics."""
+    path = metadata_path(cfg, vm)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"profile": profile, "guest_user": guest_user}, indent=2),
+                    encoding="utf-8")
+
+
+def read_metadata(cfg: Config, vm: str) -> dict:
+    path = metadata_path(cfg, vm)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def get_guest_user(cfg: Config, vm: str) -> str:
+    """Resolve the SSH user for a domain from metadata, profile, or defaults."""
+    user = (read_metadata(cfg, vm).get("guest_user") or "").strip()
+    if user:
+        return user
+    return str(cfg.defaults.get("guest_user") or "labuser")
+
+
+def _custom_profile(cfg: Config, name: str, *, iso: str | Path | None,
+                    image: str | Path | None) -> Profile:
+    """Build an ad-hoc profile from --iso/--image when no named profile exists."""
+    defaults = cfg.defaults
+
+    def _default(key: str, fallback):
+        return defaults.get(key, fallback)
+
+    return Profile(
+        name=name,
+        iso=str(iso) if iso is not None else None,
+        image=str(image) if image is not None else None,
+        os_variant=str(_default("os_variant", "generic")),
+        vcpu=int(_default("vcpu", 4)),
+        ram=parse_memory(_default("ram", "6G")),
+        disk=parse_disk(_default("disk", "48G")),
+        guest_user=str(_default("guest_user", "labuser")),
+        guest_password=str(_default("guest_password", "labpass")),
+        graphics=str(_default("graphics", "spice")),
+        network=str(_default("network", "default")),
+    )
+
+
 def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
               vcpu: int | None = None, ram: str | int | None = None,
               disk: str | int | None = None, unattended: bool = False,
@@ -344,8 +461,20 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
               start: bool = False, force: bool = False, ssh_key: str | None = None) -> dict:
     """Define a guest from a declarative profile (or custom ISO/qcow2 override)."""
     if profile_name not in cfg.profiles:
-        raise ConfigError(f"unknown profile {profile_name!r}; available: {', '.join(sorted(cfg.profiles))}")
-    profile = cfg.profiles[profile_name].merged(vcpu=vcpu, ram=ram)
+        if iso is not None or image is not None:
+            base_profile = _custom_profile(cfg, profile_name, iso=iso, image=image)
+            base_profile = base_profile.merged(vcpu=vcpu, ram=ram)
+            if disk is not None:
+                base_profile.disk = parse_disk(disk)
+        else:
+            raise ConfigError(
+                f"unknown profile {profile_name!r}; available: {', '.join(sorted(cfg.profiles))} "
+                "(or pass --iso/--image for an ad-hoc guest)"
+            )
+        profile_name = base_profile.name
+        profile = base_profile
+    else:
+        profile = cfg.profiles[profile_name].merged(vcpu=vcpu, ram=ram)
     if disk is not None:
         profile.disk = parse_disk(disk)
     vm_name = validate_name(name or profile_name)
@@ -388,9 +517,10 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
 
     seed: Path | None = None
     extra_isos: list[Path] = []
+    mac = random_mac()
     try:
         if unattended and profile.unattended:
-            seed = make_seed_iso(cfg, vm_name, profile, ssh_key=ssh_key)
+            seed = make_seed_iso(cfg, vm_name, profile, ssh_key=ssh_key, mac=mac)
         for item in profile.extra_isos:
             extra = cfg.resolve_asset(item)
             if extra:
@@ -401,29 +531,24 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
             # Instant CoW overlay: base cloud/disk image remains pristine.
             run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2",
                  "-b", str(image_path), str(disk_path)], check=True, capture=True)
+            # Grow the overlay to the profile disk size; cloud-init growpart
+            # expands the root filesystem on first boot.
+            run(["qemu-img", "resize", str(disk_path), f"{profile.disk}G"], check=False, capture=True)
         else:
             run(["qemu-img", "create", "-f", "qcow2", str(disk_path), f"{profile.disk}G"],
                 check=True, capture=True)
 
-        cmd = _hardware_args(cfg, profile, disk_path, start=start)
+        cmd = _hardware_args(cfg, profile, disk_path, vm_name=vm_name, mac=mac, start=start)
+        if image_path:
+            cmd += ["--import"]
         if profile.name == "win11" or profile.os_variant == "win11":
             cmd += ["--clock", "hypervclock_present=yes"]
         else:
             cmd += ["--console", "pty,target_type=serial"]
 
         if iso_path:
-            if unattended and seed and profile.unattended in ("kickstart", "preseed"):
-                # Boot kernel/initrd directly from the ISO so seed kernel args apply.
-                cmd += ["--location", str(iso_path)]
-                if profile.unattended == "kickstart":
-                    args = f"inst.ks=hd:LABEL=KS:/ks.cfg quiet"
-                else:
-                    args = "auto=true priority=critical preseed/file=/cdrom/preseed.cfg"
-                cmd += ["--extra-args", args]
-                attached.append(iso_path)
-            else:
-                cmd += ["--cdrom", str(iso_path)]
-                attached.append(iso_path)
+            cmd += ["--cdrom", str(iso_path)]
+            attached.append(iso_path)
         if seed:
             cmd += ["--disk", f"path={seed},device=cdrom,bus=sata"]
             attached.append(seed)
@@ -432,14 +557,18 @@ def create_vm(cfg: Config, profile_name: str, *, name: str | None = None,
 
         ensure_libvirt_access(cfg, cfg.os_dir, cfg.images_dir, cfg.shared_dir,
                               cfg.generated_dir, disk_path, *attached)
-        res = run(cmd, check=False)
-        if res.returncode != 0:
-            raise CommandError(cmd, res.returncode, res.stdout, res.stderr)
+        if start:
+            res = run(cmd, check=False)
+            if res.returncode != 0:
+                raise CommandError(cmd, res.returncode, res.stdout, res.stderr)
+        else:
+            _define_from_xml(cfg, vm_name, cmd, ephemeral=False)
     except Exception:
         if disk_path.exists():
             trash([disk_path])
         raise
 
+    write_metadata(cfg, vm_name, profile=profile_name, guest_user=profile.guest_user)
     return {"name": vm_name, "profile": profile_name, "disk": str(disk_path),
             "vcpu": profile.vcpu, "ram": profile.ram, "disk_gib": profile.disk,
             "iso": str(iso_path) if iso_path else None,
@@ -465,7 +594,14 @@ def resolve_base_image(cfg: Config, base: str) -> Path:
 
 def _define_from_xml(cfg: Config, vm_name: str, cmd: list[str], *, ephemeral: bool) -> None:
     """Generate libvirt XML with virt-install --print-xml, then define or create it."""
-    xml = run([*cmd, "--print-xml", "--dry-run"], check=True, capture=True).stdout
+    import re
+    raw = run([*cmd, "--print-xml", "--dry-run"], check=True, capture=True).stdout
+    # virt-install may emit several XML docs (pre-install and post-install with
+    # CD-ROMs ejected). Keep the first one so installation media stays attached.
+    match = re.search(r"<domain\b.*?</domain>", raw, re.S)
+    if not match:
+        raise ConfigError(f"virt-install produced no domain XML for {vm_name}")
+    xml = match.group(0)
     xml_path = cfg.generated_dir / f"{vm_name}.xml"
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_path.write_text(xml, encoding="utf-8")
@@ -473,6 +609,21 @@ def _define_from_xml(cfg: Config, vm_name: str, cmd: list[str], *, ephemeral: bo
         virsh(cfg, "create" if ephemeral else "define", str(xml_path))
     finally:
         xml_path.unlink(missing_ok=True)
+
+
+def _profile_for_image(cfg: Config, image: Path) -> Profile | None:
+    for profile in cfg.profiles.values():
+        if profile.image and Path(profile.image).name == image.name:
+            return profile
+    return None
+
+
+def _domain_uses_uefi(cfg: Config, base: str) -> bool | None:
+    """Inspect a base domain's firmware; None when base is not a domain."""
+    if not domain_exists(cfg, base):
+        return None
+    xml = virsh(cfg, "dumpxml", "--inactive", base, check=False).stdout or ""
+    return "<loader" in xml or "firmware='efi'" in xml
 
 
 def clone_vm(cfg: Config, base: str, name: str, *, count: int = 1,
@@ -491,6 +642,19 @@ def clone_vm(cfg: Config, base: str, name: str, *, count: int = 1,
     cfg.shared_dir.mkdir(parents=True, exist_ok=True)
     ensure_libvirt_access(cfg, base_image, target_dir, cfg.shared_dir)
 
+    # Inherit firmware from a base domain; image bases fall back to their matching
+    # profile (BIOS for cloud images, UEFI when a profile asks for it).
+    uefi = _domain_uses_uefi(cfg, base)
+    if uefi is None:
+        source_profile = _profile_for_image(cfg, base_image)
+        uefi = bool(source_profile.uefi) if source_profile else False
+    source_profile = _profile_for_image(cfg, base_image)
+    guest_user = (read_metadata(cfg, base).get("guest_user")
+                  or (source_profile.guest_user if source_profile else None)
+                  or str(cfg.defaults.get("guest_user") or "labuser"))
+    is_cloud = (source_profile is not None and source_profile.unattended == "cloud-init") \
+        or "cloud" in base_image.name.lower()
+
     created: list[dict] = []
     try:
         for i in range(1, count + 1):
@@ -508,26 +672,29 @@ def clone_vm(cfg: Config, base: str, name: str, *, count: int = 1,
                 "--vcpus", str(vcpu or 4), "--memory", str(ram_mib),
                 "--cpu", "host-passthrough",
                 "--disk", f"path={overlay},format=qcow2,bus=virtio,cache=writeback,discard=unmap",
-                "--os-variant", "generic",
-                "--network", f"network=default,model=virtio",
+                "--os-variant", source_profile.os_variant if source_profile else "generic",
+                "--network", "network=default,model=virtio",
                 "--graphics", "spice,listen=127.0.0.1",
                 "--channel", "spicevmc",
                 "--channel", "unix,target.type=virtio,name=org.qemu.guest_agent.0",
                 "--video", "virtio",
-                "--boot", "uefi",
                 "--noautoconsole",
             ]
+            if uefi:
+                cmd += ["--boot", "uefi"]
             if cfg.shared_dir.is_dir():
                 cmd += ["--filesystem", f"type=mount,accessmode=squash,source={cfg.shared_dir},target=shared"]
-            # Cloud images get a fresh seed so each clone gets its own hostname/IP.
-            if "cloud" in base_image.name.lower():
+            # Cloud images get a fresh seed so each clone gets its own hostname.
+            if is_cloud:
                 cloud_profile = Profile(name=vm_name, image=str(base_image),
-                                        unattended="cloud-init", guest_user="fedora")
+                                        unattended="cloud-init", guest_user=guest_user)
                 seed = make_seed_iso(cfg, vm_name, cloud_profile, ssh_key=ssh_key)
                 if seed:
                     cmd += ["--disk", f"path={seed},device=cdrom,bus=sata"]
                     ensure_libvirt_access(cfg, seed)
             _define_from_xml(cfg, vm_name, cmd, ephemeral=ephemeral)
+            write_metadata(cfg, vm_name, profile=source_profile.name if source_profile else None,
+                           guest_user=guest_user)
             created.append({"name": vm_name, "overlay": str(overlay),
                             "backing": str(base_image), "ephemeral": ephemeral})
     except Exception:

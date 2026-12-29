@@ -58,6 +58,21 @@ def test_broken_and_stale_symlinks(cfg: Config):
     assert not (cfg.iso_dir / "fedora-44-workstation-amd64.iso").is_symlink()
 
 
+def test_non_artifact_noise_is_ignored(cfg: Config):
+    created = _populate(cfg)
+    (cfg.os_dir / "rescue" / "medicat-usb" / "bin").mkdir(parents=True)
+    (cfg.os_dir / "rescue" / "medicat-usb" / "bin" / "tool.exe").write_bytes(b"x")
+    (cfg.os_dir / "rescue" / "medicat-usb" / "notes.txt").write_text("hi", encoding="utf-8")
+    (cfg.os_dir / "windows" / "runtimes" / "dlls").mkdir(parents=True)
+    (cfg.os_dir / "windows" / "runtimes" / "dlls" / "d3dx9_42.zip").write_bytes(b"x")
+    found = discover_assets(cfg.os_dir)
+    assert set(found) == set(created)
+    link_isos(cfg)
+    names = {p.name for p in cfg.iso_dir.iterdir()}
+    assert "tool.exe" not in names and "notes.txt" not in names
+    assert "d3dx9_42.zip" not in names
+
+
 def test_checksum_mismatch(cfg: Config):
     _populate(cfg)
     link_isos(cfg)

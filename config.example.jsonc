@@ -46,33 +46,37 @@
     "ubuntu-26.04": {
       "iso": "linux/ubuntu/ubuntu-26.04.1-desktop-amd64.iso",
       "os_variant": "ubuntu24.04",
-      "uefi": true,
+      "uefi": false,
       "unattended": "preseed"
     },
     "ubuntu-26.10": {
       "iso": "linux/ubuntu/ubuntu-26.10-desktop-amd64.iso",
       "os_variant": "ubuntu24.10",
-      "uefi": true,
+      "uefi": false,
       "unattended": "preseed"
     },
     "fedora-44": {
       "iso": "linux/fedora/fedora-44-workstation-amd64.iso",
       "os_variant": "fedora40",
-      "uefi": true,
+      "uefi": false,
+      "liveimg": true,
       "unattended": "kickstart"
     },
     "mint-22.3": {
       "iso": "linux/mint/mint-22.3-cinnamon-amd64.iso",
       "os_variant": "ubuntu24.04",
-      "uefi": true,
+      "uefi": false,
       "unattended": "preseed"
     },
     "fedora-cloud": {
       "image": "cloud/fedora-44-cloud-amd64.qcow2",
       "os_variant": "fedora40",
-      "uefi": true,
+      "uefi": false,
       "unattended": "cloud-init",
       "guest_user": "fedora"
+      // Optional static networking when the host bridge has no DHCP:
+      // "static_ip": "192.168.122.50/24", "gateway": "192.168.122.1",
+      // "dns": ["1.1.1.1"]
     }
   }
 }

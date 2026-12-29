@@ -17,6 +17,7 @@ from .libvirt import CommandError, domain_ip, ensure_libvirt_access, list_domain
 from .provision import (
     clone_vm,
     create_vm,
+    get_guest_user,
     lifecycle,
     snapshot_create,
     snapshot_revert,
@@ -181,7 +182,7 @@ def list_cmd() -> None:
 
 @app.command()
 def create(
-    profile: str = typer.Argument(..., help="Profile name from config.jsonc."),
+    profile: str = typer.Argument(..., help="Profile name from config.jsonc (or a name for an ad-hoc --iso/--image guest)."),
     name: str | None = typer.Option(None, "--name", help="Instance/domain name (default: profile)."),
     vcpu: int | None = typer.Option(None, "--vcpu", help="Number of vCPUs."),
     ram: str | None = typer.Option(None, "--ram", help="RAM, e.g. 6G or 6144."),
@@ -193,7 +194,7 @@ def create(
     force: bool = typer.Option(False, "--force", help="Replace an existing domain and disk."),
     ssh_key: str | None = typer.Option(None, "--ssh-key", help="Public key for cloud-init."),
 ) -> None:
-    """Define a guest from a declarative profile or custom ISO/qcow2."""
+    """Define a guest from a declarative profile or ad-hoc ISO/qcow2."""
     cfg = _cfg()
     info = _guard(create_vm, cfg, profile, name=name, vcpu=vcpu, ram=ram, disk=disk,
                   unattended=unattended, iso=iso, image=image, start=start,
@@ -295,7 +296,7 @@ def ssh(
     if ip == "-":
         rich_err.print(f"[red]error:[/red] no IPv4 address for {vm}; is it running?")
         raise typer.Exit(1)
-    target = user or "fedora"
+    target = user or _guard(get_guest_user, cfg, vm)
     cmd = ["ssh", "-o", "StrictHostKeyChecking=accept-new"]
     if key:
         cmd += ["-i", str(key)]

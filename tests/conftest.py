@@ -52,6 +52,8 @@ def fake_run(monkeypatch: pytest.MonkeyPatch):
             return subprocess.CompletedProcess(cmd, 1, "", "domain not found")
         if "domstate" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "shut off\n", "")
+        if "--print-xml" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "<domain type='kvm'><name>test</name></domain>", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     import vm_lab.libvirt as lv
