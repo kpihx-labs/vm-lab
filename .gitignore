@@ -1,0 +1,18 @@
+# Local state and generated assets (never commit binaries or host-specific paths)
+assets/
+isos/
+tmp/
+boot/
+ephemeral/
+*.iso
+*.qcow2
+*.qcow2c
+*.img
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/

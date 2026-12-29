@@ -1,0 +1,78 @@
+// vm-lab configuration (JSONC: comments and trailing commas are allowed).
+// Copy to ~/.config/vm-lab/config.jsonc (or run `vm-lab init`).
+// Every path can be absolute or ~-relative. No host-specific paths are required:
+// edit the four path keys below to match your machine, then add any custom profiles.
+
+{
+  // Root of the normalized OS asset tree (ISOs, qcow2 cloud images, drivers).
+  "os_dir": "~/OS",
+  // Directory holding guest qcow2 disks.
+  "images_dir": "~/VMs/images",
+  // Host directory exposed read-only to every guest at /mnt/shared (9p).
+  "shared_dir": "~/VMs/shared",
+  // libvirt connection URI.
+  "libvirt_uri": "qemu:///system",
+  // Gitignored local state: symlinked asset inventory and generated seed ISOs.
+  "assets_dir": "~/.config/vm-lab/assets",
+
+  // Defaults applied to profiles that do not override them.
+  "defaults": {
+    "vcpu": 4,
+    "ram": "6G",
+    "disk": "48G",
+    "guest_user": "labuser",
+    "guest_password": "labpass",
+    "graphics": "spice",
+    "network": "default"
+  },
+
+  // Extensible OS profiles. Add any custom entry with `iso` or `image`
+  // pointing to a file inside os_dir, an absolute path, or a symlink name
+  // under assets_dir/isos. Profiles are also usable via `vm-lab create`.
+  "profiles": {
+    "win11": {
+      "iso": "windows/win11-25h2-en-intl-x64.iso",
+      "os_variant": "win11",
+      "uefi": true,
+      "tpm": true,
+      "secure_boot": true,
+      "video": "qxl",
+      "vcpu": 4,
+      "ram": "6G",
+      "disk": "64G",
+      "unattended": "autounattend",
+      "extra_isos": ["virtio-win-latest.iso"]
+    },
+    "ubuntu-26.04": {
+      "iso": "linux/ubuntu/ubuntu-26.04.1-desktop-amd64.iso",
+      "os_variant": "ubuntu24.04",
+      "uefi": true,
+      "unattended": "preseed"
+    },
+    "ubuntu-26.10": {
+      "iso": "linux/ubuntu/ubuntu-26.10-desktop-amd64.iso",
+      "os_variant": "ubuntu24.10",
+      "uefi": true,
+      "unattended": "preseed"
+    },
+    "fedora-44": {
+      "iso": "linux/fedora/fedora-44-workstation-amd64.iso",
+      "os_variant": "fedora40",
+      "uefi": true,
+      "unattended": "kickstart"
+    },
+    "mint-22.3": {
+      "iso": "linux/mint/mint-22.3-cinnamon-amd64.iso",
+      "os_variant": "ubuntu24.04",
+      "uefi": true,
+      "unattended": "preseed"
+    },
+    "fedora-cloud": {
+      "image": "cloud/fedora-44-cloud-amd64.qcow2",
+      "os_variant": "fedora40",
+      "uefi": true,
+      "unattended": "cloud-init",
+      "guest_user": "fedora"
+    }
+  }
+}
