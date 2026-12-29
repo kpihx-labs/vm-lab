@@ -99,17 +99,20 @@ runcmd:
   - systemctl enable --now NetworkManager || true
   - systemctl enable --now qemu-guest-agent || true
   - systemctl enable --now spice-vdagent || true
+  - mkdir -p /mnt/shared
+  - mount -t 9p -o trans=virtio,version=9p2000.L shared /mnt/shared || true
+  - grep -q " /mnt/shared " /etc/fstab || echo "shared /mnt/shared 9p trans=virtio,version=9p2000.L,_netdev,rw 0 0" >> /etc/fstab
 {fallback_cmds}final_message: "vm-lab cloud-init complete for {name}"
 """
     meta_data = f"instance-id: {name}\nlocal-hostname: {name}\n"
     files = {"user-data": user_data, "meta-data": meta_data}
+    match_block = f'      macaddress: "{mac}"\n' if mac else '      name: "en*"\n'
     if profile.static_ip:
         routes = f"    routes:\n      - to: default\n        via: {profile.gateway}\n" if profile.gateway else ""
         nameservers = ""
         if profile.dns:
             addresses = "\n".join(f"        - {ns}" for ns in profile.dns)
             nameservers = f"    nameservers:\n      addresses:\n{addresses}\n"
-        match_block = f'      macaddress: "{mac}"\n' if mac else '      name: "en*"\n'
         files["network-config"] = (
             "version: 2\n"
             "renderer: NetworkManager\n"
@@ -120,6 +123,19 @@ runcmd:
             "    dhcp4: false\n"
             f"    addresses: [{profile.static_ip}]\n"
             f"{routes}{nameservers}"
+        )
+    else:
+        # Explicit DHCP for the guest NIC so NetworkManager brings the link up
+        # even when the cloud image ships no default connection profile.
+        files["network-config"] = (
+            "version: 2\n"
+            "renderer: NetworkManager\n"
+            "ethernets:\n"
+            "  primary:\n"
+            "    match:\n"
+            f"{match_block}"
+            "    dhcp4: true\n"
+            "    dhcp6: false\n"
         )
     return files
 

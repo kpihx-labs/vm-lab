@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 import vm_lab.libvirt as lv
 import vm_lab.provision as pv
@@ -27,15 +28,17 @@ def no_real_trash(monkeypatch: pytest.MonkeyPatch):
 
 def test_seed_file_generators(cfg: Config):
     p = cfg.profiles["fedora-cloud"]
-    cloud = pv._cloud_init_files("demo", p, ssh_key="ssh-ed25519 AAAA")
+    cloud = pv._cloud_init_files("demo", p, ssh_key="ssh-ed25519 AAAA", mac="52:54:00:aa:bb:cc")
     assert "hostname: demo" in cloud["user-data"]
     assert "ssh-ed25519 AAAA" in cloud["user-data"]
     assert "instance-id: demo" in cloud["meta-data"]
+    dhcp = yaml.safe_load(cloud["network-config"])
+    assert dhcp["ethernets"]["primary"]["dhcp4"] is True
+    assert dhcp["ethernets"]["primary"]["match"]["macaddress"] == "52:54:00:aa:bb:cc"
     static = cfg.profiles["fedora-cloud"].merged()
     static.static_ip = "192.168.122.50/24"
     static.gateway = "192.168.122.1"
     static.dns = ["1.1.1.1"]
-    import yaml
     files = pv._cloud_init_files("demo", static, mac="52:54:00:aa:bb:cc")
     parsed = yaml.safe_load(files["user-data"])
     assert parsed["hostname"] == "demo"
