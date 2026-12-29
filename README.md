@@ -4,8 +4,9 @@ Agnostic, declarative KVM/libvirt lab CLI built with **Typer** and **Rich**.
 
 - **Zero hard-coded host paths.** Everything comes from `~/.config/vm-lab/config.jsonc`
   (JSONC, seeded from [`config.example.jsonc`](config.example.jsonc)) or an explicit
-  `--config <file.jsonc>` on any command. Guest disks and shared files default to
-  XDG-friendly `~/.local/share/vm-lab/{images,shared}`.
+  `--config <file.jsonc>` on any command. Guest disks, shared files and the local
+  asset inventory default to XDG-friendly `~/.local/share/vm-lab/{assets,images,shared}`,
+  so `~/.config/vm-lab/` holds strictly `config.jsonc`.
 - **Zero-click declarative installs.** A profile's `unattended` mode (or auto-detection
   from its ISO/image) plus `guest_user`, `guest_password`, `ssh_keys`, `locale`,
   `timezone`, `packages`, `desktop`, and `static_ip`/DHCP fully drives unattended
@@ -67,8 +68,8 @@ or `VM_LAB_CONFIG` to select another configuration file.
 ```
 
 `vm-lab link-isos` walks `os_dir` and symlinks all ISOs, qcow2 images and checksum
-files into the gitignored `assets_dir/isos` inventory. Add `sha256.txt` there to have
-`vm-lab doctor` verify downloaded artifacts.
+files into the gitignored `~/.local/share/vm-lab/assets/isos` inventory (`assets_dir/isos`
+by default). Add `sha256.txt` there to have `vm-lab doctor` verify downloaded artifacts.
 
 ## Command surface
 
@@ -98,5 +99,5 @@ uv run pytest -q --timeout=30
 
 ## License
 
-[BUSL-1.1](LICENSE) — `vm-lab 1.1.0`, Change Date 2030-12-29,
+[BUSL-1.1](LICENSE) — `vm-lab 1.1.1`, Change Date 2030-12-29,
 Change License AGPL-3.0-only.

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from vm_lab.config import (
+    DEFAULT_ASSETS_DIR,
     Config,
     ConfigError,
     example_config_text,
@@ -33,6 +36,9 @@ def test_example_config_is_valid_and_agnostic():
         assert expected in data["profiles"]
     assert "/home/" not in text
     assert "π" not in text
+    assert data["assets_dir"] == "~/.local/share/vm-lab/assets"
+    assert DEFAULT_ASSETS_DIR == Path("~/.local/share/vm-lab/assets")
+    assert Config.from_dict(data).assets_dir == Path.home() / ".local/share/vm-lab/assets"
 
 
 @pytest.mark.parametrize(("raw", "expected"), [

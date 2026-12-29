@@ -54,7 +54,15 @@ def test_cloud_init_declarative_fields(cfg: Config):
     assert net["ethernets"]["primary"]["nameservers"]["addresses"] == ["192.168.122.1", "1.1.1.1"]
 
 
-def test_autoinstall_seed_is_valid_yaml_with_hashed_password(cfg: Config):
+def test_autoinstall_seed_is_valid_yaml_with_hashed_password(cfg: Config, monkeypatch):
+    import shutil
+    def _clean(paths):
+        for p in ([paths] if isinstance(paths, Path) else list(paths)):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.exists() or p.is_symlink():
+                p.unlink()
+    monkeypatch.setattr("vm_lab.provision.trash", _clean)
     p = cfg.profiles["ubuntu-server"].merged()
     p.ssh_keys = ["ssh-ed25519 AAAA lab"]
     p.packages = ["tmux"]

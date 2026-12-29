@@ -14,7 +14,7 @@ DEFAULT_CONFIG_PATH = Path("~/.config/vm-lab/config.jsonc")
 DEFAULT_OS_DIR = Path("~/OS")
 DEFAULT_IMAGES_DIR = Path("~/.local/share/vm-lab/images")
 DEFAULT_SHARED_DIR = Path("~/.local/share/vm-lab/shared")
-DEFAULT_ASSETS_DIR = Path("~/.config/vm-lab/assets")
+DEFAULT_ASSETS_DIR = Path("~/.local/share/vm-lab/assets")
 DEFAULT_LIBVIRT_URI = "qemu:///system"
 
 # Only real bootable artifacts and their verification metadata are mirrored into

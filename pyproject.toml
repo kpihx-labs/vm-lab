@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vm-lab"
-version = "1.1.0"
+version = "1.1.1"
 description = "Agnostic KVM/libvirt lab CLI: declarative OS assets, unattended guests, CoW clones and snapshots."
 readme = "README.md"
 requires-python = ">=3.11"

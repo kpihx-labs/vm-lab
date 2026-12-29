@@ -12,8 +12,9 @@
   "shared_dir": "~/.local/share/vm-lab/shared",
   // libvirt connection URI.
   "libvirt_uri": "qemu:///system",
-  // Gitignored local state: symlinked asset inventory and generated seed ISOs.
-  "assets_dir": "~/.config/vm-lab/assets",
+  // Gitignored local state under XDG data home: symlinked asset inventory and
+  // generated seed ISOs (~/.config/vm-lab holds strictly config.jsonc).
+  "assets_dir": "~/.local/share/vm-lab/assets",
 
   // Defaults applied to profiles that do not override them. Provisioning keys
   // (ssh_keys, locale, timezone, packages, desktop, static_ip/DHCP) drive

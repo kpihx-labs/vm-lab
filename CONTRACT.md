@@ -1,4 +1,4 @@
-# vm-lab contract (v1.1.0)
+# vm-lab contract (v1.1.1)
 
 1. **Agnosticism.** The published package, example config, docs and tests contain no
    personal host paths, no machine-specific identifiers and no project-specific jargon.
@@ -24,5 +24,5 @@
    kickstart, preseed or Autounattend settings (user, password, ssh_keys, locale,
    timezone, packages, desktop, static_ip/DHCP). Seeds are generated automatically from
    config unless `--no-unattended` is given.
-8. **License.** BUSL-1.1 (`vm-lab 1.1.0`, Change Date 2030-12-29,
+8. **License.** BUSL-1.1 (`vm-lab 1.1.1`, Change Date 2030-12-29,
    Change License AGPL-3.0-only).
